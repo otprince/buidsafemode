@@ -1,0 +1,40 @@
+name: safemode-switch
+on: [push, workflow_dispatch]
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - run: |
+          cat > a.m <<'E'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #import <unistd.h>
+          #import <stdio.h>
+          static IMP gSMS;
+          // Documents/.force_safemode 存在 => 每次启动都进入安全模式
+          static BOOL hSMS(id s, SEL c){
+            const char *home = getenv("HOME");
+            char buf[512];
+            if (home) {
+              snprintf(buf, sizeof(buf), "%s/Documents/.force_safemode", home);
+              if (access(buf, F_OK) == 0) return YES;
+            }
+            return gSMS ? ((BOOL(*)(id,SEL))gSMS)(s, c) : NO;
+          }
+          __attribute__((constructor)) static void initSM(void){
+            Class k = objc_getClass("MMSafeModeMgr");
+            if (!k) { NSLog(@"[SafeModeSwitch] class missing"); return; }
+            Method m = class_getInstanceMethod(k, sel_registerName("shouldEnterSafeMode"));
+            if (!m) { NSLog(@"[SafeModeSwitch] method missing"); return; }
+            gSMS = method_setImplementation(m, (IMP)hSMS);
+            NSLog(@"[SafeModeSwitch] hooked");
+          }
+          E
+          S=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -isysroot "$S" -dynamiclib -fobjc-arc -framework Foundation -o SafeModeSwitch.dylib a.m || clang -arch arm64 -miphoneos-version-min=15.0 -isysroot "$S" -dynamiclib -fobjc-arc -framework Foundation -o SafeModeSwitch.dylib a.m
+          echo "--- ad-hoc 签名 ---"
+          brew install ldid || true
+          ldid -S SafeModeSwitch.dylib || echo "ldid 缺失，产物未签名"
+          ls -l SafeModeSwitch.dylib
+      - uses: actions/upload-artifact@v4
+        with: {name: SafeModeSwitch, path: SafeModeSwitch.dylib}
