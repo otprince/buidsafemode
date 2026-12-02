@@ -1,0 +1,125 @@
+name: Build ProtobufGuard v16
+on:
+  workflow_dispatch:
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - name: Source
+        run: |
+          mkdir -p src && cat > src/Tweak.m << 'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #import <objc/message.h>
+          #include <string.h>
+
+          // ===== ProtobufGuard v16 (恢复 v14 判定 + 借用真名) =====
+          // v15 教训: 给 long string 加了 size@8/data@16 校验, 把 v14 已验证有效
+          //   的真名(b0=119)误判为非法 -> O=0 B=0 全程假名 -> 收发延时/通知丢失复现.
+          // v16: pgValidString 逐字恢复 v14 (long string 无条件放行, 已实证不崩且
+          //   收发/通知恢复), 仅保留 v15 的"真名缓存 + B 类借用"新增逻辑.
+          //   A 类拿到真名 -> 记住指针; B 类取不到 -> 借用同一真名而非假名.
+          //   崩溃场景(nil+offset=0x17)仍被 v14 判定拦下 -> 有真名用真名, 否则假名兜底.
+
+          static IMP   gOrigMlln = NULL;
+          static void *gRealName = NULL;             // 缓存 A 类的真名 std::string 指针
+          static char  gFallback[24] = {18,'l','o','n','g','l','i','n','k',0};
+          static long  gMllnCnt=0, gOwn=0, gBorrow=0, gFb=0;
+          static int   gLogN=0;
+
+          static NSString* pgDoc(NSString *leaf) {
+              return [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]
+                      stringByAppendingPathComponent:leaf];
+          }
+          static void pgLog(NSString *line) {
+              NSString *p = pgDoc(@".pg_v16_diag.txt");
+              NSString *old = [NSString stringWithContentsOfFile:p
+                               encoding:NSUTF8StringEncoding error:nil];
+              NSString *all = old ? [old stringByAppendingFormat:@"%@\n", line]
+                                  : [NSString stringWithFormat:@"%@\n", line];
+              [all writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+          }
+          static void pgLogLimited(NSString *line) {
+              if (gLogN < 60) { gLogN++; pgLog(line); }
+          }
+
+          // 与 v14 完全一致: 只做 libc++ std::string 首字节布局校验.
+          // long string (b0 最低位为 1) 无条件放行 —— v14 实证有效.
+          static BOOL pgValidString(void *p) {
+              if (!p) return NO;
+              unsigned long v = (unsigned long)p;
+              if (v < 0x10000) return NO;            // 排除 nil+offset 坏址(0x17)
+              if (v & 7) return NO;                  // 8 字节对齐
+              unsigned char b0 = *(const unsigned char *)v;
+              if ((b0 & 1) == 0)
+                  return ((unsigned long)(b0 >> 1)) <= 22;   // short
+              return YES;                             // long: 无条件放行(v14 已验证)
+          }
+
+          static void* hMlln(id self, SEL _cmd) {
+              gMllnCnt++;
+              void *real = NULL;
+              if (gOrigMlln) real = ((void*(*)(id, SEL))gOrigMlln)(self, _cmd);
+
+              const char *src = "fake";
+              void *ret = (void *)gFallback;
+
+              if (pgValidString(real)) {
+                  gRealName = real;                   // A 类: 记住真名
+                  ret = real;
+                  src = "own";
+                  gOwn++;
+              } else if (gRealName && pgValidString(gRealName)) {
+                  ret = gRealName;                    // B 类: 借用缓存真名
+                  src = "borrow";
+                  gBorrow++;
+              } else {
+                  gFb++;
+              }
+
+              if (gMllnCnt <= 60) {
+                  pgLogLimited([NSString stringWithFormat:
+                      @"[v16] M#%ld self=%lu real=%lu realname=%lu src=%s O=%ld B=%ld F=%ld",
+                      gMllnCnt, (unsigned long)self, (unsigned long)real,
+                      (unsigned long)gRealName, src, gOwn, gBorrow, gFb]);
+              }
+              return ret;
+          }
+
+          __attribute__((constructor))
+          static void entry(void) {
+              @autoreleasepool {
+                  pgLog(@"[v16] boot");
+                  Class mmc = objc_getClass("MMContext");
+                  Method mm = mmc ? class_getInstanceMethod(mmc,
+                                    sel_registerName("marsLongLinkName")) : NULL;
+                  if (mm) {
+                      gOrigMlln = method_setImplementation(mm, (IMP)hMlln);
+                      pgLog(@"[v16] hMlln installed");
+                  } else pgLog(@"[v16] hMlln MISSING");
+              }
+          }
+          OBJC
+      - name: Build (arm64 + arm64e)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for arch in arm64 arm64e; do
+            xcrun -sdk $SDK clang -arch $arch -dynamiclib \
+              -framework Foundation -fobjc-arc \
+              -install_name @rpath/ProtobufGuard.dylib \
+              -o src/ProtobufGuard_$arch.dylib src/Tweak.m || exit 1
+          done
+          lipo -create src/ProtobufGuard_arm64.dylib src/ProtobufGuard_arm64e.dylib \
+            -output ProtobufGuard.dylib
+      - name: Sign (ad-hoc, required by LiveContainer)
+        run: |
+          brew install ldid || true
+          ldid -S ProtobufGuard.dylib
+          otool -l ProtobufGuard.dylib | grep -A3 CODE_SIGNATURE || true
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          # 固定名 ProtobufGuard: 下载解压后文件名就是 ProtobufGuard.dylib,
+          # LiveContainer 加载器只认这个名字; 版本号看 yml name 与水印.
+          name: ProtobufGuard
+          path: ProtobufGuard.dylib
