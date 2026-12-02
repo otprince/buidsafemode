@@ -1,0 +1,112 @@
+name: Build ProtobufGuard v11
+on:
+  workflow_dispatch:
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - name: Source
+        run: |
+          mkdir -p src && cat > src/Tweak.m << 'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #include <string.h>
+
+          // ===== ProtobufGuard v11 (auto-real-name, 保守版) =====
+          // 与 v9 完全相同的编译结构, 只替换 hook 逻辑:
+          //   先调原 getter 拿真名字, 校验 std::string 结构合法才放行;
+          //   非法才回退到结构合法的固定短串 "longlink".
+          //   去掉了 v10 里 _dyld_* 与 %p/id 等易编译失败的写法.
+
+          static IMP   gOrig = NULL;
+          static char  gFallback[24] = {18,'l','o','n','g','l','i','n','k',0};
+          static volatile long gCalls = 0, gPass = 0, gFallbackN = 0;
+
+          static NSString* pgDoc(NSString *leaf) {
+              return [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]
+                      stringByAppendingPathComponent:leaf];
+          }
+          static void pgLog(NSString *line) {
+              NSString *p = pgDoc(@".pg_v11_diag.txt");
+              NSString *old = [NSString stringWithContentsOfFile:p
+                               encoding:NSUTF8StringEncoding error:nil];
+              NSString *all = old ? [old stringByAppendingFormat:@"%@\n", line]
+                                  : [NSString stringWithFormat:@"%@\n", line];
+              [all writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              NSLog(@"[ProtobufGuard v11] %@", line);
+          }
+
+          // real 是 getter 返回的 self+ivar_offset (内嵌 std::string 地址).
+          // libc++ 64: short b0=size<<1(低bit 0,size<=22); long size@+8,ptr@+16.
+          static BOOL pgValid(unsigned long selfAddr, const void *p) {
+              if (!p) return NO;
+              unsigned long v = (unsigned long)p;
+              if (v < 0x10000 || (v & 7)) return NO;
+              if (selfAddr < 0x10000 || v <= selfAddr
+                  || (v - selfAddr) > 0x2000) return NO;
+              unsigned char b0 = *(const unsigned char *)p;
+              if ((b0 & 1) == 0) return ((unsigned long)(b0 >> 1)) <= 22;
+              unsigned long dp = *(const unsigned long *)((const char *)p + 16);
+              unsigned long long sz = *(const unsigned long long *)((const char *)p + 8);
+              if (dp < 0x10000 || (dp & 7)) return NO;
+              if (sz > (1ULL << 30)) return NO;
+              return YES;
+          }
+
+          static void* hMlln(id self, SEL _cmd) {
+              gCalls++;
+              void *real = NULL;
+              if (gOrig) real = ((void*(*)(id, SEL))gOrig)(self, _cmd);
+              unsigned long sa = (unsigned long)self;
+
+              if (pgValid(sa, real)) {
+                  gPass++;
+                  if (gPass <= 3)
+                      pgLog([NSString stringWithFormat:@"[v11] PASS real=%p size-ok", real]);
+                  return real;
+              }
+              gFallbackN++;
+              if (gFallbackN <= 3)
+                  pgLog([NSString stringWithFormat:@"[v11] FALLBACK real=%p calls=%ld",
+                         real, gCalls]);
+              return (void*)gFallback;
+          }
+
+          __attribute__((constructor))
+          static void entry(void) {
+              @autoreleasepool {
+                  pgLog(@"[v11] boot");
+                  Class mmc = NSClassFromString(@"MMContext");
+                  Method m = mmc ? class_getInstanceMethod(mmc,
+                                    sel_registerName("marsLongLinkName")) : NULL;
+                  if (m) {
+                      gOrig = method_setImplementation(m, (IMP)hMlln);
+                      pgLog([NSString stringWithFormat:@"[v11] HOOKED ok=%d",
+                             method_getImplementation(m) == (IMP)hMlln]);
+                  } else {
+                      pgLog(@"[v11] NOT HOOKED");
+                  }
+              }
+          }
+          OBJC
+      - name: Build (arm64 + arm64e)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for arch in arm64 arm64e; do
+            xcrun -sdk $SDK clang -arch $arch -dynamiclib \
+              -framework Foundation -fobjc-arc \
+              -install_name @rpath/ProtobufGuard.dylib \
+              -o src/ProtobufGuard_$arch.dylib src/Tweak.m || exit 1
+          done
+          lipo -create src/ProtobufGuard_arm64.dylib src/ProtobufGuard_arm64e.dylib \
+            -output ProtobufGuard.dylib
+      - name: Sign (ad-hoc, required by LiveContainer)
+        run: |
+          brew install ldid || true
+          ldid -S ProtobufGuard.dylib
+          otool -l ProtobufGuard.dylib | grep -A3 CODE_SIGNATURE || true
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProtobufGuardV11
+          path: ProtobufGuard.dylib
