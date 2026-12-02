@@ -1,0 +1,138 @@
+name: Build ProtobufGuard v13
+on:
+  workflow_dispatch:
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - name: Source
+        run: |
+          mkdir -p src && cat > src/Tweak.m << 'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #import <objc/message.h>
+          #include <string.h>
+
+          // ===== ProtobufGuard v13 (源头诊断 + 智能兜底) =====
+          // 实证: v12 诊断 pass=0 / replay=0 / fb==mlln, 原 getter 全程返回 0.
+          //   hMlln 被调用说明 self 非 nil, 但 gOrigMlln(self) == 0.
+          //   崩溃 std::string::operator= 读 0x17, 疑点转移到 self 本身.
+          // 前 4 版都在"返回值"上打补丁, 从未记录 self / currentContext 真值.
+          // v13: A-保留兜底防崩(已验证); B-记录 self 与 currentContext 地址;
+          //      C-self 有效且真 std::string 合法则放行真名(功能恢复).
+          // 不再 hook TryStart (v12 证明延迟无效且徒增调用).
+
+          static IMP   gOrigMlln = NULL;
+          static IMP   gOrigCtx  = NULL;
+          static Class gCtxClass = Nil;
+          static char  gFallback[24] = {18,'l','o','n','g','l','i','n','k',0};
+          static long  gMllnCnt = 0, gCtxCnt = 0, gPass = 0, gFb = 0;
+          static int   gLogN = 0;
+
+          static NSString* pgDoc(NSString *leaf) {
+              return [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]
+                      stringByAppendingPathComponent:leaf];
+          }
+          static void pgLog(NSString *line) {
+              NSString *p = pgDoc(@".pg_v13_diag.txt");
+              NSString *old = [NSString stringWithContentsOfFile:p
+                               encoding:NSUTF8StringEncoding error:nil];
+              NSString *all = old ? [old stringByAppendingFormat:@"%@\n", line]
+                                  : [NSString stringWithFormat:@"%@\n", line];
+              [all writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+          }
+          static void pgLogLimited(NSString *line) {
+              if (gLogN < 24) { gLogN++; pgLog(line); }
+          }
+
+          // 判断 p 是否是 self 内嵌的合法 libc++ std::string 对象地址
+          static BOOL pgValidString(id self, void *p) {
+              if (!p) return NO;
+              unsigned long s = (unsigned long)self;
+              unsigned long v = (unsigned long)p;
+              if (s < 0x10000 || (s & 7)) return NO;
+              if (v < 0x10000 || (v & 7)) return NO;
+              if (v <= s || (v - s) > 0x2000) return NO;
+              unsigned char b0 = *(const unsigned char *)v;
+              if ((b0 & 1) == 0) return ((unsigned long)(b0 >> 1)) <= 22; // short
+              return YES; // long: 结构标记合法
+          }
+
+          // --- hook +[MMContext currentContext]: 源头诊断, 不改返回值 ---
+          static id hCtx(id self, SEL _cmd) {
+              id ctx = nil;
+              if (gOrigCtx) ctx = ((id(*)(id, SEL))gOrigCtx)(self, _cmd);
+              gCtxCnt++;
+              if (gCtxCnt <= 16) {
+                  pgLogLimited([NSString stringWithFormat:
+                                @"[v13] CTX self=%lu ret=%lu",
+                                (unsigned long)self, (unsigned long)ctx]);
+              }
+              return ctx;
+          }
+
+          // --- hook -[MMContext marsLongLinkName]: 智能兜底 ---
+          static void* hMlln(id self, SEL _cmd) {
+              gMllnCnt++;
+              void *real = NULL;
+              if (gOrigMlln) real = ((void*(*)(id, SEL))gOrigMlln)(self, _cmd);
+              if (gMllnCnt <= 16) {
+                  pgLogLimited([NSString stringWithFormat:
+                                @"[v13] MLLN self=%lu real=%lu",
+                                (unsigned long)self, (unsigned long)real]);
+              }
+              if (pgValidString(self, real)) {
+                  gPass++;
+                  pgLogLimited(@"[v13] PASS real string");
+                  return real;          // 真名, 功能完整
+              }
+              gFb++;
+              return (void*)gFallback;  // 兜底, 不崩
+          }
+
+          __attribute__((constructor))
+          static void entry(void) {
+              @autoreleasepool {
+                  pgLog(@"[v13] boot");
+                  gCtxClass = objc_getClass("MMContext");
+
+                  Class mmc = gCtxClass;
+                  Method mm = mmc ? class_getInstanceMethod(mmc,
+                                    sel_registerName("marsLongLinkName")) : NULL;
+                  if (mm) {
+                      gOrigMlln = method_setImplementation(mm, (IMP)hMlln);
+                      pgLog(@"[v13] hMlln installed");
+                  } else pgLog(@"[v13] hMlln MISSING");
+
+                  // class 方法 currentContext
+                  Class meta = mmc ? object_getClass((id)mmc) : Nil;
+                  Method cm = meta ? class_getInstanceMethod(meta,
+                                    sel_registerName("currentContext")) : NULL;
+                  if (cm) {
+                      gOrigCtx = method_setImplementation(cm, (IMP)hCtx);
+                      pgLog(@"[v13] hCtx installed");
+                  } else pgLog(@"[v13] hCtx MISSING");
+              }
+          }
+          OBJC
+      - name: Build (arm64 + arm64e)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for arch in arm64 arm64e; do
+            xcrun -sdk $SDK clang -arch $arch -dynamiclib \
+              -framework Foundation -fobjc-arc \
+              -install_name @rpath/ProtobufGuard.dylib \
+              -o src/ProtobufGuard_$arch.dylib src/Tweak.m || exit 1
+          done
+          lipo -create src/ProtobufGuard_arm64.dylib src/ProtobufGuard_arm64e.dylib \
+            -output ProtobufGuard.dylib
+      - name: Sign (ad-hoc, required by LiveContainer)
+        run: |
+          brew install ldid || true
+          ldid -S ProtobufGuard.dylib
+          otool -l ProtobufGuard.dylib | grep -A3 CODE_SIGNATURE || true
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProtobufGuardV13
+          path: ProtobufGuard.dylib
