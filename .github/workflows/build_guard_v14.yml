@@ -1,0 +1,154 @@
+name: Build ProtobufGuard v14
+on:
+  workflow_dispatch:
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - name: Source
+        run: |
+          mkdir -p src && cat > src/Tweak.m << 'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #import <objc/message.h>
+          #include <string.h>
+
+          // ===== ProtobufGuard v14 (放行堆上真名 + context 重试 + 递归保护) =====
+          // v13 实证: currentContext 全程稳定(4452205504), 但前 3 次 marsLongLinkName
+          //   的 self=4452204736 != currentContext, 是半初始化实例 -> real=0;
+          //   第 4 次 self=4720107968 real=4689000432(堆上独立 std::string) 却被
+          //   pgValidString 的 "v<=s || v-s>0x2000" 误杀 -> 全程假名 -> 朋友圈刷不出.
+          // v14 修正:
+          //   1) 去掉 "真名必须在 self 内8KB" 的错误限制; 只按 libc++ std::string
+          //      首字节布局判定, 并排除 nil+offset 产生的极小坏址(0x17).
+          //   2) self 取不到真名时, 改从 [MMContext currentContext] 这个已就绪单例
+          //      用原始 IMP 重取真名 -> 修复半初始化实例导致的空名.
+          //   3) gInHook 递归保护: 钩子里取 context 若再次触发本钩子, 直接兜底.
+          //   兜底假名保留(已验证不崩); 只要拿到合法真名就放行(恢复长连接功能).
+
+          static IMP   gOrigMlln = NULL;
+          static Class gCtxClass = Nil;
+          static SEL   gSelCtx   = NULL;
+          static char  gFallback[24] = {18,'l','o','n','g','l','i','n','k',0};
+          static long  gMllnCnt = 0, gPass = 0, gFb = 0, gPassSelf = 0, gPassCtx = 0;
+          static int   gLogN = 0, gInHook = 0;
+
+          static NSString* pgDoc(NSString *leaf) {
+              return [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]
+                      stringByAppendingPathComponent:leaf];
+          }
+          static void pgLog(NSString *line) {
+              NSString *p = pgDoc(@".pg_v14_diag.txt");
+              NSString *old = [NSString stringWithContentsOfFile:p
+                               encoding:NSUTF8StringEncoding error:nil];
+              NSString *all = old ? [old stringByAppendingFormat:@"%@\n", line]
+                                  : [NSString stringWithFormat:@"%@\n", line];
+              [all writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+          }
+          static void pgLogLimited(NSString *line) {
+              if (gLogN < 40) { gLogN++; pgLog(line); }
+          }
+
+          // 判断 p 是否是可安全交给 std::string::operator= 的合法 std::string 对象.
+          // 不要求 p 位于 self 内部: 长字符串的数据在堆上, 对象本身也可能被搬移.
+          static BOOL pgValidString(void *p) {
+              if (!p) return NO;
+              unsigned long v = (unsigned long)p;
+              if (v < 0x10000) return NO;          // 排除 nil+offset 的极小坏址(0x17)
+              if (v & 7) return NO;                // std::string 至少 8 字节对齐
+              unsigned char b0 = *(const unsigned char *)v;
+              if ((b0 & 1) == 0)                   // short string: size=b0>>1, <=22
+                  return ((unsigned long)(b0 >> 1)) <= 22;
+              return YES;                          // long string: 标记位合法
+          }
+
+          // 取已就绪的单例 context (此时 currentContext 不再被本 dylib hook,
+          // 但 gInHook 仍防止其内部回调 marsLongLinkName 造成递归).
+          static id pgGetCtx(void) {
+              if (!gCtxClass || !gSelCtx) return nil;
+              return ((id(*)(id, SEL))objc_msgSend)((id)gCtxClass, gSelCtx);
+          }
+
+          // --- hook -[MMContext marsLongLinkName] ---
+          static void* hMlln(id self, SEL _cmd) {
+              gMllnCnt++;
+              if (gInHook) { gFb++; return (void*)gFallback; }  // 递归: 直接兜底
+              gInHook = 1;
+
+              void *real = NULL;
+              const char *src = "self";
+              if (gOrigMlln) real = ((void*(*)(id, SEL))gOrigMlln)(self, _cmd);
+
+              // self 是半初始化实例 -> 换用 currentContext 单例重取真名
+              if (!pgValidString(real)) {
+                  id ctx = pgGetCtx();
+                  if (ctx && ctx != self && gOrigMlln) {
+                      void *r2 = ((void*(*)(id, SEL))gOrigMlln)(ctx, _cmd);
+                      if (pgValidString(r2)) { real = r2; src = "ctx"; }
+                  }
+              }
+
+              BOOL ok = pgValidString(real);
+              if (ok) {
+                  gPass++;
+                  if (src[0] == 'c') gPassCtx++; else gPassSelf++;
+              } else {
+                  gFb++;
+              }
+              gInHook = 0;
+
+              if (gMllnCnt <= 32) {
+                  pgLogLimited([NSString stringWithFormat:
+                      @"[v14] MLLN#%ld self=%lu real=%lu ok=%d src=%s",
+                      gMllnCnt, (unsigned long)self, (unsigned long)real, (int)ok, src]);
+                  if (ok) {
+                      unsigned char b0 = *(const unsigned char *)real;
+                      pgLogLimited([NSString stringWithFormat:
+                          @"[v14] PASS src=%s b0=%d slen=%lu P=%ld C=%ld F=%ld",
+                          src, (int)b0, (unsigned long)((b0 & 1) ? 0 : (b0 >> 1)),
+                          gPassSelf, gPassCtx, gFb]);
+                  }
+              }
+              return ok ? real : (void*)gFallback;
+          }
+
+          __attribute__((constructor))
+          static void entry(void) {
+              @autoreleasepool {
+                  pgLog(@"[v14] boot");
+                  gCtxClass = objc_getClass("MMContext");
+                  gSelCtx   = sel_registerName("currentContext");
+
+                  Class mmc = gCtxClass;
+                  Method mm = mmc ? class_getInstanceMethod(mmc,
+                                    sel_registerName("marsLongLinkName")) : NULL;
+                  if (mm) {
+                      gOrigMlln = method_setImplementation(mm, (IMP)hMlln);
+                      pgLog(@"[v14] hMlln installed");
+                  } else pgLog(@"[v14] hMlln MISSING");
+              }
+          }
+          OBJC
+      - name: Build (arm64 + arm64e)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for arch in arm64 arm64e; do
+            xcrun -sdk $SDK clang -arch $arch -dynamiclib \
+              -framework Foundation -fobjc-arc \
+              -install_name @rpath/ProtobufGuard.dylib \
+              -o src/ProtobufGuard_$arch.dylib src/Tweak.m || exit 1
+          done
+          lipo -create src/ProtobufGuard_arm64.dylib src/ProtobufGuard_arm64e.dylib \
+            -output ProtobufGuard.dylib
+      - name: Sign (ad-hoc, required by LiveContainer)
+        run: |
+          brew install ldid || true
+          ldid -S ProtobufGuard.dylib
+          otool -l ProtobufGuard.dylib | grep -A3 CODE_SIGNATURE || true
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          # 固定名 ProtobufGuard: 下载解压后文件名就是 ProtobufGuard.dylib,
+          # LiveContainer 加载器只认这个名字; 版本号看 yml name 与水印.
+          name: ProtobufGuard
+          path: ProtobufGuard.dylib
