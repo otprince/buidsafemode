@@ -1,0 +1,142 @@
+name: Build ProtobufGuard v10
+on:
+  workflow_dispatch:
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - name: Source
+        run: |
+          mkdir -p src && cat > src/Tweak.m << 'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #include <mach-o/dyld.h>
+          #include <string.h>
+          #include <stdint.h>
+
+          // ===== ProtobufGuard v10 (auto-real-name) =====
+          // 崩溃根因: -[MMContext marsLongLinkName] 返回的是 self+offset,
+          //   即对象内嵌 std::string 的地址. 该字段在 Login CGI 抢跑时是
+          //   坏的 std::string -> std::string::operator= 读 0x17 崩溃.
+          //   getter 本身只是地址运算, 不会崩; 崩在下游 operator=.
+          // v8: 永久返回 ""      -> 止血但长连接名空, 网络功能全废.
+          // v9: 永久返回固定名    -> 止血+收发恢复, 但朋友圈/公众号仍废(假名).
+          // v10: 先调原实现拿到真 name, 校验 std::string 结构合法才放行;
+          //      非法才回退到结构合法的固定短串 "longlink".
+          //      => 真名字可用时功能完整, 不可用时至少不崩且收发正常.
+
+          static IMP gOrig = NULL;
+          static volatile long gCalls = 0, gPass = 0, gFallback = 0;
+          static int gLogSample = 0;
+
+          // libc++ 64-bit std::string: 24 bytes.
+          // short: byte0 = size<<1 (低 bit=0), 字符在 byte1.. ; size<=22
+          // fallback = 结构合法的 short string "longlink" (9 chars -> b0=18)
+          static char gFallback[24] = {18,'l','o','n','g','l','i','n','k',0};
+
+          static BOOL pgStringLooksValid(id self, const void *p) {
+              if (!p) return NO;
+              uintptr_t v = (uintptr_t)p;
+              if (v < 0x10000 || (v & 7)) return NO;   // 地址太小/未对齐
+              // getter 返回 self+ivar_offset, 故 real 必在 self 之后且距离很小;
+              // 防止野 self 指向未映射页导致读 b0 时二次崩溃.
+              uintptr_t s = (uintptr_t)self;
+              if (s < 0x10000 || v <= s || (v - s) > 0x2000) return NO;
+              unsigned char b0 = *(const unsigned char *)p;
+              if ((b0 & 1) == 0) {                      // short string
+                  return (b0 >> 1) <= 22;
+              }
+              // long string: size(+8), data pointer(+16)
+              uintptr_t dp = *(const uintptr_t *)((const char *)p + 16);
+              uint64_t  sz = *(const uint64_t *)((const char *)p + 8);
+              if (dp < 0x10000 || (dp & 7)) return NO;
+              if (sz > (1ULL << 30)) return NO;
+              return YES;
+          }
+
+          static NSString *pgDiagDir(void) {
+              uint32_t n = _dyld_image_count();
+              for (uint32_t i = 0; i < n; i++) {
+                  const char *nm = _dyld_get_image_name(i);
+                  if (nm && strstr(nm, "ProtobufGuard"))
+                      return [[NSString stringWithUTF8String:nm]
+                              stringByDeletingLastPathComponent];
+              }
+              return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+          }
+          static void pgLog(NSString *line) {
+              NSString *p = [pgDiagDir() stringByAppendingPathComponent:@".pg_v10_diag.txt"];
+              NSString *old = [NSString stringWithContentsOfFile:p
+                               encoding:NSUTF8StringEncoding error:nil];
+              NSString *all = old ? [old stringByAppendingFormat:@"%@\n", line]
+                                  : [NSString stringWithFormat:@"%@\n", line];
+              [all writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              NSLog(@"[ProtobufGuard v10] %@", line);
+          }
+
+          static void *hMlln(id self, SEL _cmd) {
+              gCalls++;
+              void *real = NULL;
+              if (gOrig) real = ((void *(*)(id, SEL))gOrig)(self, _cmd);
+
+              if (pgStringLooksValid(self, real)) {
+                  gPass++;
+                  if (gLogSample < 12) {
+                      gLogSample++;
+                      unsigned char b0 = *(const unsigned char *)real;
+                      pgLog([NSString stringWithFormat:
+                             @"PASS  self=%p real=%p b0=0x%02x size=%lu",
+                             self, real, b0, (unsigned long)(b0 >> 1)]);
+                  }
+                  return real;                 // 真名字 -> 功能完整
+              }
+
+              gFallback++;
+              if (gLogSample < 12) {
+                  gLogSample++;
+                  pgLog([NSString stringWithFormat:
+                         @"FALLBACK self=%p real=%p calls=%ld",
+                         self, real, gCalls]);
+              }
+              return (void *)gFallback;        // 结构合法的假名 -> 不崩
+          }
+
+          __attribute__((constructor))
+          static void entry(void) {
+              @autoreleasepool {
+                  pgLog(@"[v10] boot");
+                  Class mmc = NSClassFromString(@"MMContext");
+                  Method m = mmc ? class_getInstanceMethod(mmc,
+                                    sel_registerName("marsLongLinkName")) : NULL;
+                  if (m) {
+                      gOrig = method_setImplementation(m, (IMP)hMlln);
+                      pgLog([NSString stringWithFormat:
+                             @"[v10] HOOKED orig=%p ok=%d",
+                             gOrig, method_getImplementation(m) == (IMP)hMlln]);
+                  } else {
+                      pgLog(@"[v10] NOT HOOKED (MMContext/method missing)");
+                  }
+              }
+          }
+          OBJC
+      - name: Build (arm64 + arm64e)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for arch in arm64 arm64e; do
+            xcrun -sdk $SDK clang -arch $arch -dynamiclib \
+              -framework Foundation -fobjc-arc \
+              -install_name @rpath/ProtobufGuard.dylib \
+              -o src/ProtobufGuard_$arch.dylib src/Tweak.m || exit 1
+          done
+          lipo -create src/ProtobufGuard_arm64.dylib src/ProtobufGuard_arm64e.dylib \
+            -output ProtobufGuard.dylib
+      - name: Sign (ad-hoc, required by LiveContainer)
+        run: |
+          brew install ldid || true
+          ldid -S ProtobufGuard.dylib
+          otool -l ProtobufGuard.dylib | grep -A3 CODE_SIGNATURE || true
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProtobufGuardV10
+          path: ProtobufGuard.dylib
