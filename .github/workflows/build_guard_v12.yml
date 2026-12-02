@@ -1,0 +1,179 @@
+name: Build ProtobufGuard v12
+on:
+  workflow_dispatch:
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - name: Source
+        run: |
+          mkdir -p src && cat > src/Tweak.m << 'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #import <objc/message.h>
+          #include <string.h>
+          #include <dispatch/dispatch.h>
+
+          // ===== ProtobufGuard v12 (延迟登录 CGI 到 Mars 就绪) =====
+          // 诊断实证: marsLongLinkName 每次启动仅被调用 2-3 次, 原实现
+          //   返回 NULL (Mars 尚未初始化). 没有真名可放行 -> v10/v11 等价于 v9.
+          // 现象: 划掉后台重启 -> 登录 CGI(getexptappconfig 等)在坏上下文抢跑,
+          //   hook 后不崩但配置没拉到 -> 朋友圈/公众号/表情包/通知全废.
+          // v12 策略:
+          //   A - 保留 hMlln 兜底防崩, 真名合法放行, 否则固定短串.
+          //   B - hook TryStart, Mars 未就绪即原 getter 返回 NULL 时, 不丢事件,
+          //       dispatch_after 延迟 2s 重试, 最多 3 次, 让 CGI 在就绪后重跑.
+          //       这样配置能拉到, 功能恢复.
+
+          static IMP   gOrigMlln = NULL;
+          static IMP   gOrigTry  = NULL;
+          static Class gCtxClass = Nil;
+          static char  gFallback[24] = {18,'l','o','n','g','l','i','n','k',0};
+          static volatile long gMllnCalls = 0, gPass = 0, gFb = 0;
+          static volatile long gTryCalls = 0, gDeferred = 0, gReplayed = 0;
+          static int gLogN = 0;
+
+          static NSString* pgDoc(NSString *leaf) {
+              return [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]
+                      stringByAppendingPathComponent:leaf];
+          }
+          static void pgLog(NSString *line) {
+              NSString *p = pgDoc(@".pg_v12_diag.txt");
+              NSString *old = [NSString stringWithContentsOfFile:p
+                               encoding:NSUTF8StringEncoding error:nil];
+              NSString *all = old ? [old stringByAppendingFormat:@"%@\n", line]
+                                  : [NSString stringWithFormat:@"%@\n", line];
+              [all writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              NSLog(@"[ProtobufGuard v12] %@", line);
+          }
+          static void pgLogLimited(NSString *line) {
+              if (gLogN < 20) { gLogN++; pgLog(line); }
+          }
+
+          // 原 getter 是否给出可用的 longlink name
+          static BOOL pgMarsReady(void) {
+              if (!gCtxClass || !gOrigMlln) return NO;
+              id ctx = ((id(*)(Class, SEL))objc_msgSend)(gCtxClass,
+                        sel_registerName("currentContext"));
+              if (!ctx) return NO;
+              void *nm = ((void*(*)(id, SEL))gOrigMlln)(ctx,
+                         sel_registerName("marsLongLinkName"));
+              if (!nm) return NO;
+              unsigned long v = (unsigned long)nm;
+              if (v < 0x10000 || (v & 7)) return NO;
+              unsigned char b0 = *(const unsigned char *)nm;
+              if ((b0 & 1) == 0) return ((unsigned long)(b0 >> 1)) <= 22;
+              return YES;
+          }
+
+          // --- 兜底 hook: 防 operator= 读 0x17 ---
+          static void* hMlln(id self, SEL _cmd) {
+              gMllnCalls++;
+              void *real = NULL;
+              if (gOrigMlln) real = ((void*(*)(id, SEL))gOrigMlln)(self, _cmd);
+              if (real) {
+                  unsigned long v = (unsigned long)real;
+                  unsigned long s = (unsigned long)self;
+                  if (v >= 0x10000 && (v & 7) == 0 && s >= 0x10000
+                      && v > s && (v - s) <= 0x2000) {
+                      unsigned char b0 = *(const unsigned char *)real;
+                      if ((b0 & 1) == 0 && ((unsigned long)(b0 >> 1)) <= 22) {
+                          gPass++;
+                          return real;
+                      }
+                  }
+              }
+              gFb++;
+              return (void*)gFallback;
+          }
+
+          // --- TryStart hook: Mars 未就绪则延迟重试, 不丢事件 ---
+          static void pgReplay(id s, SEL c, int left) {
+              @autoreleasepool {
+                  if (pgMarsReady()) {
+                      gReplayed++;
+                      pgLogLimited([NSString stringWithFormat:
+                                    @"[v12] REPLAY ok left=%d", left]);
+                      if (gOrigTry) ((BOOL(*)(id, SEL))gOrigTry)(s, c);
+                      return;
+                  }
+                  if (left > 0) {
+                      dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(2.0 * NSEC_PER_SEC)),
+                                     dispatch_get_global_queue(
+                                       DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                          pgReplay(s, c, left - 1);
+                      });
+                  } else {
+                      pgLog([NSString stringWithFormat:
+                             @"[v12] GIVEUP mlln=%ld pass=%ld fb=%ld try=%ld defer=%ld replay=%ld",
+                             gMllnCalls, gPass, gFb, gTryCalls, gDeferred, gReplayed]);
+                      // 放弃时仍尝试一次, 兜底 hook 会防崩
+                      if (gOrigTry) ((BOOL(*)(id, SEL))gOrigTry)(s, c);
+                  }
+              }
+          }
+
+          static BOOL hTry(id s, SEL c) {
+              gTryCalls++;
+              if (pgMarsReady()) {
+                  return gOrigTry ? ((BOOL(*)(id, SEL))gOrigTry)(s, c) : NO;
+              }
+              gDeferred++;
+              pgLogLimited([NSString stringWithFormat:
+                            @"[v12] DEFER try=%ld", gTryCalls]);
+              __strong id strongS = s;
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                             (int64_t)(2.0 * NSEC_PER_SEC)),
+                             dispatch_get_global_queue(
+                               DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                  pgReplay(strongS, c, 3);
+              });
+              return YES;   // 告诉调用方已启动, 避免走错误分支
+          }
+
+          __attribute__((constructor))
+          static void entry(void) {
+              @autoreleasepool {
+                  pgLog(@"[v12] boot");
+                  gCtxClass = objc_getClass("MMContext");
+
+                  Class mmc = gCtxClass;
+                  Method mm = mmc ? class_getInstanceMethod(mmc,
+                                    sel_registerName("marsLongLinkName")) : NULL;
+                  if (mm) {
+                      gOrigMlln = method_setImplementation(mm, (IMP)hMlln);
+                      pgLog(@"[v12] hMlln installed");
+                  } else pgLog(@"[v12] hMlln MISSING");
+
+                  Class ev = objc_getClass("ProtobufEvent");
+                  Method tm = ev ? class_getInstanceMethod(ev,
+                                    sel_registerName("TryStart")) : NULL;
+                  if (tm) {
+                      gOrigTry = method_setImplementation(tm, (IMP)hTry);
+                      pgLog(@"[v12] hTry installed");
+                  } else pgLog(@"[v12] hTry MISSING");
+              }
+          }
+          OBJC
+      - name: Build (arm64 + arm64e)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for arch in arm64 arm64e; do
+            xcrun -sdk $SDK clang -arch $arch -dynamiclib \
+              -framework Foundation -fobjc-arc \
+              -install_name @rpath/ProtobufGuard.dylib \
+              -o src/ProtobufGuard_$arch.dylib src/Tweak.m || exit 1
+          done
+          lipo -create src/ProtobufGuard_arm64.dylib src/ProtobufGuard_arm64e.dylib \
+            -output ProtobufGuard.dylib
+      - name: Sign (ad-hoc, required by LiveContainer)
+        run: |
+          brew install ldid || true
+          ldid -S ProtobufGuard.dylib
+          otool -l ProtobufGuard.dylib | grep -A3 CODE_SIGNATURE || true
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProtobufGuardV12
+          path: ProtobufGuard.dylib
