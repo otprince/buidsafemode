@@ -1,0 +1,141 @@
+name: Build ProtobufGuard v17diag (ExptService 纯诊断)
+on:
+  workflow_dispatch:
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - name: Source
+        run: |
+          mkdir -p src && cat > src/Tweak.m << 'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #import <objc/message.h>
+          #include <string.h>
+
+          // ===== v17diag: 纯诊断版 =====
+          // 只记录 ExptService 配置方法调用, 不改变任何行为 (全部先记日志再调原实现).
+          // 关键: 故意不含 hMlln(v16 防崩/借真名逻辑会卡登录), 因此可在
+          //       "闪退->自诊断->清缓存->完整登录" 全程开着, 抓到登录那一刻
+          //       ExptService 到底调了哪些方法/什么顺序/标志位怎么变.
+          // 这份清单是 v17 "冷启动重放哪些初始化" 的唯一依据.
+          // 日志: .pg_v17diag.txt (每次启动先清空, 最终留下最后一次=登录那次).
+
+          static long gSeq = 0;   // 全局调用序号, 用于还原跨方法调用顺序
+
+          static NSString* pgDoc(NSString *leaf) {
+              return [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]
+                      stringByAppendingPathComponent:leaf];
+          }
+          static void pgReset(NSString *file) {
+              NSString *p = pgDoc(file);
+              [@"" writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+          }
+          static void pgLogTo(NSString *file, NSString *line) {
+              NSString *p = pgDoc(file);
+              NSString *old = [NSString stringWithContentsOfFile:p
+                               encoding:NSUTF8StringEncoding error:nil];
+              NSString *all = old ? [old stringByAppendingFormat:@"%@\n", line]
+                                  : [NSString stringWithFormat:@"%@\n", line];
+              [all writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+          }
+          static void pgDiag(NSString *line) { pgLogTo(@".pg_v17diag.txt", line); }
+
+          // ---- 无返回值参数的 void 方法 ----
+          #define PG_HOOK_VOID(NAME)                                            \
+          static IMP gOrig_##NAME = NULL;                                       \
+          static long gCnt_##NAME = 0;                                          \
+          static void h_##NAME(id self, SEL _cmd) {                             \
+              long seq = ++gSeq;                                                \
+              long cnt = ++gCnt_##NAME;                                         \
+              pgDiag([NSString stringWithFormat:@"[expt] #%03ld %s #%ld self=%lu",\
+                      seq, #NAME, cnt, (unsigned long)self]);                    \
+              if (gOrig_##NAME) ((void(*)(id,SEL))gOrig_##NAME)(self,_cmd);      \
+          }
+
+          PG_HOOK_VOID(getSvrExpt)
+          PG_HOOK_VOID(getSvrExptByManulLogin)
+          PG_HOOK_VOID(tryToLoadAppExpt)
+          PG_HOOK_VOID(tryToLoadExpt)
+          PG_HOOK_VOID(checkToGetSvrAppExpt)
+          PG_HOOK_VOID(getAppSvrExpt)
+          PG_HOOK_VOID(loadAppExpt)
+          PG_HOOK_VOID(loadExpt)
+
+          // hadLoadedAppExpt 返回 BOOL, 记录返回值(判断"已加载标志位"是否关键)
+          static IMP gOrig_hadLoadedAppExpt = NULL;
+          static long gCnt_hadLoadedAppExpt = 0;
+          static BOOL h_hadLoadedAppExpt(id self, SEL _cmd) {
+              BOOL r = NO;
+              if (gOrig_hadLoadedAppExpt)
+                  r = ((BOOL(*)(id,SEL))gOrig_hadLoadedAppExpt)(self,_cmd);
+              long seq = ++gSeq;
+              long cnt = ++gCnt_hadLoadedAppExpt;
+              pgDiag([NSString stringWithFormat:@"[expt] #%03ld hadLoadedAppExpt #%ld -> %d",
+                      seq, cnt, (int)r]);
+              return r;
+          }
+
+          // setHadLoadedAppExpt: 带一个 BOOL 参数
+          static IMP gOrig_setHadLoadedAppExpt = NULL;
+          static long gCnt_setHadLoadedAppExpt = 0;
+          static void h_setHadLoadedAppExpt(id self, SEL _cmd, BOOL v) {
+              long seq = ++gSeq;
+              long cnt = ++gCnt_setHadLoadedAppExpt;
+              pgDiag([NSString stringWithFormat:@"[expt] #%03ld setHadLoadedAppExpt: #%ld <- %d",
+                      seq, cnt, (int)v]);
+              if (gOrig_setHadLoadedAppExpt)
+                  ((void(*)(id,SEL,BOOL))gOrig_setHadLoadedAppExpt)(self,_cmd,v);
+          }
+
+          static void installInst(Class c, const char *selName, IMP newImp, IMP *orig) {
+              if (!c) return;
+              Method m = class_getInstanceMethod(c, sel_registerName(selName));
+              if (m) { *orig = method_setImplementation(m, newImp); }
+          }
+
+          __attribute__((constructor))
+          static void entry(void) {
+              @autoreleasepool {
+                  pgReset(@".pg_v17diag.txt");
+                  pgDiag(@"[v17diag] boot (diag-only, no anti-crash)");
+
+                  Class ex = objc_getClass("ExptService");
+                  if (ex) {
+                      pgDiag(@"[v17diag] ExptService found");
+                      installInst(ex,"getSvrExpt",(IMP)h_getSvrExpt,&gOrig_getSvrExpt);
+                      installInst(ex,"getSvrExptByManulLogin",(IMP)h_getSvrExptByManulLogin,&gOrig_getSvrExptByManulLogin);
+                      installInst(ex,"tryToLoadAppExpt",(IMP)h_tryToLoadAppExpt,&gOrig_tryToLoadAppExpt);
+                      installInst(ex,"tryToLoadExpt",(IMP)h_tryToLoadExpt,&gOrig_tryToLoadExpt);
+                      installInst(ex,"checkToGetSvrAppExpt",(IMP)h_checkToGetSvrAppExpt,&gOrig_checkToGetSvrAppExpt);
+                      installInst(ex,"getAppSvrExpt",(IMP)h_getAppSvrExpt,&gOrig_getAppSvrExpt);
+                      installInst(ex,"loadAppExpt",(IMP)h_loadAppExpt,&gOrig_loadAppExpt);
+                      installInst(ex,"loadExpt",(IMP)h_loadExpt,&gOrig_loadExpt);
+                      installInst(ex,"hadLoadedAppExpt",(IMP)h_hadLoadedAppExpt,&gOrig_hadLoadedAppExpt);
+                      installInst(ex,"setHadLoadedAppExpt:",(IMP)h_setHadLoadedAppExpt,&gOrig_setHadLoadedAppExpt);
+                      pgDiag(@"[v17diag] expt hooks done");
+                  } else pgDiag(@"[v17diag] ExptService MISSING");
+              }
+          }
+          OBJC
+      - name: Build (arm64 + arm64e)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for arch in arm64 arm64e; do
+            xcrun -sdk $SDK clang -arch $arch -dynamiclib \
+              -framework Foundation -fobjc-arc \
+              -install_name @rpath/ProtobufGuard.dylib \
+              -o src/ProtobufGuard_$arch.dylib src/Tweak.m || exit 1
+          done
+          lipo -create src/ProtobufGuard_arm64.dylib src/ProtobufGuard_arm64e.dylib \
+            -output ProtobufGuard.dylib
+      - name: Sign (ad-hoc, required by LiveContainer)
+        run: |
+          brew install ldid || true
+          ldid -S ProtobufGuard.dylib
+          otool -l ProtobufGuard.dylib | grep -A3 CODE_SIGNATURE || true
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProtobufGuard
+          path: ProtobufGuard.dylib
