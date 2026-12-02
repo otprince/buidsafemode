@@ -1,0 +1,148 @@
+name: Build ProtobufGuard v9
+on:
+  workflow_dispatch:
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - name: Source
+        run: |
+          mkdir -p src && cat > src/Tweak.m << 'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #include <string.h>
+          #include <dispatch/dispatch.h>
+
+          // ===== ProtobufGuard v9 (基于 v8 优化) =====
+          // 崩溃: std::string::operator=(const std::string&) 读坏引用 0x17
+          //       mmevent::cgievent 线程 -> ProtobufEvent realStart
+          // v8  : 把 -[MMContext marsLongLinkName] 永久钉成 "" -> 止血成功,
+          //       但 Mars 长连接名空, 收发消息/朋友圈全废.
+          // v9  : 同一 hook 点, 四模式可配置, 一个 dylib 测到底:
+          //   Documents/.pg_v9_mode  = keep | smart | restore | empty
+          //       keep   (默认): 无条件返回非空固定名 -> 已知止血 + 名字不空
+          //       smart          : self 有效则调原实现拿真实名(功能完整);
+          //                        self 为 nil/野指针才返回空串止血
+          //       restore        : 启动期返回固定名, delay 秒后恢复原实现
+          //       empty          : v8 原样(空串), 作对照
+          //   Documents/.pg_v9_name  = 固定名内容(默认 longlink)
+          //   Documents/.pg_v9_delay = restore 秒数(默认 20)
+          // 配置文件用 AFC 直接写, 改完杀掉微信重开即可, 无需重编译.
+
+          static IMP   gOrig = NULL;
+          static Method gMethod = NULL;
+          static int   gMode = 0;          // 0=keep 1=smart 2=restore 3=empty
+          static const char kEmpty[] = "";
+          static char  gName[128] = "longlink";
+          static volatile long gCalls = 0, gBadSelf = 0;
+
+          static NSString* pgDoc(NSString *leaf) {
+              return [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]
+                      stringByAppendingPathComponent:leaf];
+          }
+          static void pgLog(NSString *line) {
+              NSString *p = pgDoc(@".pg_v9_diag.txt");
+              NSString *old = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+              NSString *all = old ? [old stringByAppendingFormat:@"%@\n", line]
+                                  : [NSString stringWithFormat:@"%@\n", line];
+              [all writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              NSLog(@"[ProtobufGuard v9] %@", line);
+          }
+
+          static void* hMlln(id self, SEL _cmd) {
+              gCalls++;
+              if (gMode == 3) return (void*)kEmpty;              // empty: v8 原样
+              if (gMode == 1) {                                   // smart
+                  uintptr_t p = (uintptr_t)self;
+                  if (p < 0x10000) {                              // nil / 野指针 -> 原 getter 会 add 出坏地址
+                      gBadSelf++;
+                      return (void*)kEmpty;
+                  }
+                  // self 看起来正常: 调原实现拿真实长连接名, 保住功能
+                  if (gOrig) return ((void*(*)(id, SEL))gOrig)(self, _cmd);
+                  return (void*)gName;
+              }
+              return (void*)gName;                                // keep / restore
+          }
+
+          static void pgRestore(void) {
+              if (gMethod && gOrig) {
+                  method_setImplementation(gMethod, gOrig);
+                  pgLog([NSString stringWithFormat:
+                         @"[v9] RESTORED original IMP (calls=%ld badSelf=%ld)",
+                         gCalls, gBadSelf]);
+              }
+          }
+
+          __attribute__((constructor))
+          static void entry(void) {
+              @autoreleasepool {
+                  NSString *mode = [NSString stringWithContentsOfFile:pgDoc(@".pg_v9_mode")
+                                    encoding:NSUTF8StringEncoding error:nil];
+                  mode = [[mode stringByTrimmingCharactersInSet:
+                           [NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+                  if      ([mode isEqualToString:@"smart"])   gMode = 1;
+                  else if ([mode isEqualToString:@"restore"]) gMode = 2;
+                  else if ([mode isEqualToString:@"empty"])   gMode = 3;
+                  else                                        gMode = 0;
+
+                  NSString *nm = [NSString stringWithContentsOfFile:pgDoc(@".pg_v9_name")
+                                  encoding:NSUTF8StringEncoding error:nil];
+                  nm = [nm stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                  if (nm.length > 0 && nm.length < 127)
+                      strncpy(gName, nm.UTF8String, sizeof(gName)-1);
+
+                  NSString *ds = [NSString stringWithContentsOfFile:pgDoc(@".pg_v9_delay")
+                                  encoding:NSUTF8StringEncoding error:nil];
+                  NSInteger delay = [ds integerValue];
+                  if (delay <= 0 || delay > 600) delay = 20;
+
+                  pgLog([NSString stringWithFormat:
+                         @"[v9] boot mode=%@ name=%s delay=%ld",
+                         (gMode==0?@"keep":(gMode==1?@"smart":(gMode==2?@"restore":@"empty"))),
+                         gName, (long)delay]);
+
+                  Class mmc = NSClassFromString(@"MMContext");
+                  Method m = mmc ? class_getInstanceMethod(mmc, sel_registerName("marsLongLinkName")) : NULL;
+                  if (m) {
+                      gOrig = method_setImplementation(m, (IMP)hMlln);
+                      gMethod = m;
+                      pgLog([NSString stringWithFormat:@"[v9] HOOKED orig=%p now=%p ok=%d",
+                             gOrig, method_getImplementation(m),
+                             method_getImplementation(m) == (IMP)hMlln]);
+                  } else {
+                      pgLog(@"[v9] NOT HOOKED (MMContext/method missing)");
+                  }
+
+                  if (gMode == 2 && gOrig) {
+                      dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(delay * NSEC_PER_SEC)),
+                                     dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                          pgRestore();
+                      });
+                  }
+              }
+          }
+          OBJC
+      - name: Build (arm64 + arm64e)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for arch in arm64 arm64e; do
+            xcrun -sdk $SDK clang -arch $arch -dynamiclib \
+              -framework Foundation -fobjc-arc \
+              -install_name @rpath/ProtobufGuard.dylib \
+              -o src/ProtobufGuard_$arch.dylib src/Tweak.m || exit 1
+          done
+          lipo -create src/ProtobufGuard_arm64.dylib src/ProtobufGuard_arm64e.dylib \
+            -output ProtobufGuard.dylib
+      - name: Sign (ad-hoc, required by LiveContainer)
+        run: |
+          brew install ldid || true
+          ldid -S ProtobufGuard.dylib
+          otool -l ProtobufGuard.dylib | grep -A3 CODE_SIGNATURE || true
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProtobufGuardV9
+          path: ProtobufGuard.dylib
